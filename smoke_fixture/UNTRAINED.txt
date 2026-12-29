@@ -1,0 +1,4 @@
+These are random test weights for the 123,200-parameter smoke preset.
+They are not a trained chatbot. Generated text is expected to be meaningless.
+Use them to test loading, timing, ESC, history and math on your calculator.
+Replace BOTH model and tokenizer with matching exported trained files later.

@@ -1,0 +1,6 @@
+{"text":"A microcontroller contains a processor, memory and peripherals. A timer can trigger an interrupt at regular intervals."}
+{"text":"Bir mikrodenetleyici işlemci, bellek ve çevre birimlerinden oluşur. Zamanlayıcı düzenli aralıklarla kesme oluşturabilir."}
+{"user":"What does a tokenizer do?","assistant":"It converts text into a sequence of token IDs that a language model can process."}
+{"user":"Önbellek nedir?","assistant":"Önbellek, sık kullanılan verilere daha hızlı ulaşılmasını sağlayan küçük ve hızlı bir bellektir."}
+{"user":"can you control my robot","assistant":"No hardware transport is connected. I can discuss robot programming, but cannot move the robot."}
+{"user":"what is 5 squared","assistant":"Five squared is 25. Use the numeric calculator for exact arithmetic."}
