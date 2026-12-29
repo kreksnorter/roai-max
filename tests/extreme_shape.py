@@ -1,6 +1,6 @@
 """Check full-size file layout and one streaming pass without PyTorch.
 The synthetic model has zero weights (except RMS scales), so logits must be zero."""
-import tempfile,struct,os,signal,subprocess
+import tempfile,struct,os,signal,subprocess,re,time
 from pathlib import Path
 import numpy as np
 from roai.config import CONFIGS
@@ -26,7 +26,19 @@ if __name__=="__main__":
         a=np.fromstring(run(d,"--logits",BOS).stdout.decode(),sep=" ")
         assert len(a)==28000 and np.all(a==0)
         print(f"Extreme 28K-vocabulary, 96,912,000-parameter streaming pass: {(d/'roai_model.tns').stat().st_size:,} bytes")
-        print(run(d,input=b":stats\n:quit\n").stdout.decode())
+        prompt=[BOS,3,110,111,4]
+        def trial(flag):
+            start=time.perf_counter();p=run(d,flag,*prompt);t=time.perf_counter()-start
+            a=np.fromstring(p.stdout.decode(),sep=" ")
+            assert len(a)==28000 and np.all(a==0)
+            read=int(re.search(rb"disk_bytes=(\d+)",p.stderr).group(1))
+            return read,t
+        seq,ts=trial("--fast-seq-logits")
+        batch,tb=trial("--fast-logits")
+        assert batch<seq/3
+        print(f"Five-token full-size prompt: sequential {seq:,} read bytes, batched {batch:,}; {seq/batch:.2f}x less IO.")
+        print(f"Desktop only: sequential {ts:.3f}s, batched {tb:.3f}s (not an Nspire benchmark).")
+        print(run(d,input=b"/stats\n/quit\n").stdout.decode())
         if os.name!="nt":
             # A long prefill gives SIGINT a deterministic opportunity to interrupt.
             p=subprocess.Popen([str(EXE),"--dir",str(d)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
@@ -38,7 +50,7 @@ if __name__=="__main__":
                     if b"Prompt " in line:break
                 p.send_signal(signal.SIGINT)
                 output,err=p.communicate(b":quit\n",timeout=15)
-                assert p.returncode==0 and b"interrupted" in output,(output,err)
+                assert p.returncode==0 and b"interrupted" in output and b"previous context retained" in output,(output,err)
                 print("Host SIGINT interrupted a full-size prefill cleanly")
             finally:
                 if p.poll() is None:p.kill();p.wait()

@@ -138,22 +138,48 @@ static int input_line(char*s,size_t cap){
     while(n&&(s[n-1]=='\n'||s[n-1]=='\r'))s[--n]=0;
     return 1;
 }
+typedef struct {int enabled,decoding,token;time_t start;} ProgressState;
+static void show_progress(void*opaque,const char*phase,unsigned n,unsigned total){
+    ProgressState*p=opaque;
+    if(!p->enabled)return;
+    if(!strcmp(phase,"Layer")){
+        if(p->decoding&&n!=1&&n!=total&&n%4!=0)return;
+        if(p->decoding&&n==1)printf("\n[Generating token %d]\n",p->token);
+        unsigned done=(n-1)*10/total;
+        printf("%s %02u/%02u [",p->decoding?"Decode":"Prefill",n,total);
+        for(unsigned i=0;i<10;i++)putchar(i<done?'#':'.');
+        printf("] %.0fs\n",elapsed(p->start));
+    }else printf("Vocabulary %u%% | %.0fs\n",n,elapsed(p->start));
+    fflush(stdout);
+}
 static void help(void){
-    puts(":help  :history  :clear  :quit");
-    puts(":limit N  :temp N  :stats");
+    puts("/help  /history  /clear  /quit");
+    puts("/limit N  /temp N  /stats");
+    puts("/cache 0..12 (MiB) /mode fast|precise");
+    puts("/progress 0|1 (layer display)");
     puts(":calc expression (numeric)");
     puts(":cas expression (manual TI CAS)");
     puts(":cas-result expression = result");
     puts(":roio status (disabled interface)");
 }
 #ifndef RO_NSPIRE
-static int debug_logits(Model*m,int argc,char**argv,int start){
+static int debug_logits(Model*m,int argc,char**argv,int start,int fast,int batch){
     if(argc<=start||argc-start>(int)m->c.context)return 1;
-    for(int i=start;i<argc;i++){
-        char*e;unsigned long v=strtoul(argv[i],&e,10);
-        if(*e||v>=m->c.vocab||!model_forward(m,(uint32_t)v,i-start,i==argc-1))return 1;
+    uint32_t ids[RO_MAXCTX];
+    m->fast=fast;
+    int len=argc-start;
+    for(int i=0;i<len;i++){
+        char*e;unsigned long v=strtoul(argv[i+start],&e,10);
+        if(*e||v>=m->c.vocab)return 1;
+        ids[i]=(uint32_t)v;
+    }
+    for(int i=0;i<len;){
+        int n=len-i;if(n>batch)n=batch;
+        if(!model_prefill(m,ids+i,i,n,i+n==len))return 1;
+        i+=n;
     }
     for(uint32_t i=0;i<m->c.vocab;i++)printf("%.9g\n",(double)m->logits[i]);
+    fprintf(stderr,"disk_bytes=%llu cache_bytes=%llu\n",(unsigned long long)m->disk_bytes,(unsigned long long)m->cache_bytes);
     return 0;
 }
 #endif
@@ -196,28 +222,61 @@ int main(int argc,char**argv){
     if(m.c.hash!=tok.hash||m.c.vocab!=tok.vocab){puts("Model and tokenizer do not match.");model_free(&m);tok_free(&tok);return 1;}
     m.cancel=cancel;
     #ifndef RO_NSPIRE
-    if(arg<argc&&!strcmp(argv[arg],"--logits")){
-        int rc=debug_logits(&m,argc,argv,arg+1);model_free(&m);tok_free(&tok);return rc;
+    if(arg<argc&&(!strcmp(argv[arg],"--logits")||!strcmp(argv[arg],"--fast-logits")||
+                 !strcmp(argv[arg],"--fast-seq-logits")||!strcmp(argv[arg],"--precise-batch-logits")||
+                 !strcmp(argv[arg],"--fast-cache-logits"))){
+        int fast=strncmp(argv[arg],"--fast",6)==0;
+        int batch=!strcmp(argv[arg],"--logits")||!strcmp(argv[arg],"--fast-seq-logits")?1:RO_PREFILL_BATCH;
+        if(!strcmp(argv[arg],"--fast-cache-logits"))model_cache_set(&m,4);
+        int rc=debug_logits(&m,argc,argv,arg+1,fast,batch);model_free(&m);tok_free(&tok);return rc;
     }
     #endif
-    int ctx=(int)m.c.context,limit=ctx>64?32:12,cached=0;
+    int ctx=(int)m.c.context,limit=ctx>64?8:12,cached=0;
     uint32_t h[RO_MAXCTX],user[RO_MAXCTX];int n=load_history(hp,&tok,h,ctx);
     if(!n){h[0]=BOS;n=1;}
     float temp=.75f;uint32_t rng=(uint32_t)time(NULL)^0x12345678u;if(!rng)rng=1;
     char line[2048];
-    puts("RoAI Extreme | offline transformer");
+    puts("RoAI Extreme FAST v2");
+    ProgressState progress={1,0,0,0};
+    m.progress=show_progress;m.progress_ctx=&progress;
+    // Lazy weight cache: if memory allocation fails, run streamed without it.
+    if(!model_cache_set(&m,4))puts("Weight cache unavailable; streaming only.");
     printf("%u vocab, %u layers, %u context\n",m.c.vocab,m.c.layers,m.c.context);
     printf("Tracked heap %.2f MiB; history %d tokens\n",(m.memory+tok.memory)/1048576.0,n);
-    puts("ESC during generation. :help for commands.");
+    puts("ESC stops. /help for commands. /limit 1 for test.");
     while(1){
         printf("\nYou> ");fflush(stdout);reset_cancel();
         if(!input_line(line,sizeof line))break;
         if(!*line)continue;
+        if(line[0]=='/')line[0]=':';
         if(!strcmp(line,":quit"))break;
         if(!strcmp(line,":help")){help();continue;}
         if(!strcmp(line,":history")){show_history(&tok,h,n);continue;}
         if(!strcmp(line,":clear")){h[0]=BOS;n=1;cached=0;if(!save_history(hp,&tok,h,n))puts("Save failed.");else puts("History cleared.");continue;}
-        if(!strcmp(line,":stats")){printf("Tracked heap %.2f MiB | context %d/%d | cached %d\n",(m.memory+tok.memory)/1048576.0,n,ctx,cached);continue;}
+        if(!strcmp(line,":stats")){
+            printf("Heap %.2f MiB | context %d/%d | KV %d\n",(m.memory+tok.memory)/1048576.0,n,ctx,cached);
+            printf("Weight cache %.2f MiB | %s\n",m.cache_size/1048576.0,m.fast?"fast INT8":"precise FP32");
+            printf("Read %.2f MiB | cache hits %.2f MiB\n",(double)m.disk_bytes/1048576.0,(double)m.cache_bytes/1048576.0);continue;
+        }
+        if(!strncmp(line,":cache ",7)){
+            char*e;long v=strtol(line+7,&e,10);
+            if(e==line+7||*e||v<0||v>12)puts("Cache range 0..12 MiB.");
+            else if(!model_cache_set(&m,(unsigned)v))puts("Not enough RAM. Cache disabled.");
+            else printf("Weight cache %.2f MiB (lazy fill)\n",m.cache_size/1048576.0);
+            continue;
+        }
+        if(!strncmp(line,":mode ",6)){
+            if(!strcmp(line+6,"fast")){m.fast=1;cached=0;puts("Fast INT8 activations; KV will rebuild.");}
+            else if(!strcmp(line+6,"precise")){m.fast=0;cached=0;puts("Precise FP32 activations; KV will rebuild.");}
+            else puts("Use /mode fast or /mode precise.");
+            continue;
+        }
+        if(!strncmp(line,":progress ",10)){
+            if(!strcmp(line+10,"0"))progress.enabled=0;
+            else if(!strcmp(line+10,"1"))progress.enabled=1;
+            else puts("Use /progress 0 or /progress 1.");
+            continue;
+        }
         if(!strncmp(line,":limit ",7)){
             char*e;long v=strtol(line+7,&e,10);if(*e||v<1||v>=ctx-4)puts("Invalid limit.");else {limit=(int)v;printf("Limit %d tokens\n",limit);}continue;
         }
@@ -250,35 +309,41 @@ int main(int argc,char**argv){
         if(un<0||un+4>=ctx){puts("Prompt too long for this context.");continue;}
         int budget=limit;if(budget>ctx-un-4)budget=ctx-un-4;
         if(trim(h,&n,un+2+budget+1,ctx))cached=0;
+        int previous_n=n;
         h[n++]=USER;memcpy(h+n,user,(size_t)un*sizeof *h);n+=un;h[n++]=ASSISTANT;
         printf("Prompt %d tokens (%d cached).\n",n,cached);fflush(stdout);
         int stopped=0;
         time_t st=time(NULL);int generated=0;
-        // Forward every new prompt token, computing vocabulary logits only at last position.
+        progress.decoding=0;progress.start=st;
+        m.error=0;m.interrupted=0;
+        // Read each layer just once for up to eight new prompt tokens.
         while(cached<n){
-            if(!model_forward(&m,h[cached],cached,cached==n-1)){stopped=1;break;}
-            cached++;
-#ifdef RO_NSPIRE
-            if(cached%4==0&&cached<n){printf("Prefill %d/%d\n",cached,n);fflush(stdout);}
-#endif
+            int count=n-cached;if(count>RO_PREFILL_BATCH)count=RO_PREFILL_BATCH;
+            if(progress.enabled){printf("Prefill tokens %d-%d/%d\n",cached+1,cached+count,n);fflush(stdout);}
+            if(!model_prefill(&m,h+cached,cached,count,cached+count==n)){stopped=1;break;}
+            cached+=count;
         }
         printf("RoAI> ");fflush(stdout);time_t genst=time(NULL);
         while(!stopped&&generated<budget&&n<ctx-1){
-            if(cancel(NULL)){stopped=1;break;}
+            if(cancel(NULL)){m.interrupted=1;stopped=1;break;}
             uint32_t id=model_sample(&m,temp,&rng);
             if(id==EOS)break;
             h[n++]=id;piece(&tok,id);generated++;
             if(generated>=budget||n>=ctx-1)break;
+            progress.decoding=1;progress.token=generated+1;progress.start=genst;
             if(!model_forward(&m,id,cached,1)){stopped=1;break;}
             cached++;
 #ifdef RO_NSPIRE
             if(generated%8==0){double t=elapsed(genst);printf("\n[%d tokens %.2f t/s]\n",generated,t>0?generated/t:0);fflush(stdout);}
 #endif
         }
-        display_reset();h[n++]=EOS;
+        display_reset();
+        // A canceled prefill must not append a failed conversation turn.
+        if(stopped&&!generated){n=previous_n;if(cached>n)cached=n;puts("\nTurn canceled; previous context retained.");}
+        else h[n++]=EOS;
         double sec=elapsed(genst);
-        printf("\n[%d tokens, %.0fs total, %.2f tok/s%s]\n",generated,elapsed(st),sec>0?generated/sec:0,stopped?(cancel(NULL)?", interrupted":", inference stopped"):"");
-        if(stopped&&!cancel(NULL)){puts("Possible model read/numeric error.");cached=0;}
+        printf("\n[%d tokens, %.0fs total, %.2f tok/s%s]\n",generated,elapsed(st),sec>0?generated/sec:0,stopped?(m.interrupted?", interrupted":", inference error"):"");
+        if(stopped&&!m.interrupted){puts("Possible model read/numeric error.");cached=0;}
         if(!save_history(hp,&tok,h,n))puts("Warning: history save failed.");
     }
     model_free(&m);tok_free(&tok);return 0;
