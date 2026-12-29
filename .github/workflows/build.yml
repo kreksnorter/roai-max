@@ -1,0 +1,71 @@
+name: RoAI Extreme - test and build Ndless
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "nspire/**"
+      - "roai/**"
+      - "tests/**"
+      - "Makefile"
+      - ".github/workflows/build.yml"
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Native portable tests
+        run: |
+          python -m pip install numpy
+          make host
+          python -m tests.smoke
+          python -m tests.extreme_shape
+      - name: Tiny actual PyTorch training and export
+        run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m roai.prepare --seed-data
+          python -m roai.tokenizer --preset smoke
+          python -m roai.train --preset smoke --device cpu --steps 4 --batch 2 --accum 1 --eval-every 4 --val-limit 4
+          python -m roai.validate --val work/val.jsonl --int4
+          python -m roai.export --out build/trained_smoke
+          python -m tests.training_parity work/best.pt
+      - name: Upload experimental tiny trained files
+        uses: actions/upload-artifact@v4
+        with:
+          name: tiny-pipeline-test-weights
+          path: build/trained_smoke/
+          if-no-files-found: error
+
+  ndless:
+    needs: portable
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Ndless SDK
+        uses: Ziyang-Bai/setup-ndless@v1
+      - name: Compile
+        run: |
+          command -v nspire-gcc
+          command -v nspire-ld
+          command -v genzehn
+          command -v make-prg
+          make ndless
+          test -s build/RoAI_Extreme.tns
+      - name: Package smoke launch
+        run: |
+          mkdir -p build/deploy
+          cp build/RoAI_Extreme.tns smoke_fixture/*.tns build/deploy/
+          cp smoke_fixture/UNTRAINED.txt build/deploy/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RoAI-Extreme-Ndless-smoke
+          path: build/deploy/
+          if-no-files-found: error
